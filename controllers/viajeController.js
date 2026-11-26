@@ -1,112 +1,106 @@
 const Viaje = require('../models/Viaje');
 
-// 1. Iniciar un nuevo viaje en la base de datos
+// 1. Iniciar un nuevo viaje desde el celular del chofer
 exports.iniciarViaje = async (req, res) => {
-    try {
-        // Recibimos los datos enviados desde el celular del chofer
-        const { informacion_viaje, pasajeros_a_bordo } = req.body;
+  try {
+    const { chofer_id, ruta_id, nombre_ruta_ejecutada, hora_inicio, asistencia_pasajeros } = req.body;
 
-        // Validamos que vengan pasajeros en el bus
-        if (!pasajeros_a_bordo || pasajeros_a_bordo.length === 0) {
-            return res.status(400).json({ 
-                ok: false, 
-                msg: 'No se puede iniciar un viaje sin pasajeros a bordo.' 
-            });
-        }
-
-        // Lógica automática: Calculamos la cantidad de personas según la lista enviada
-        informacion_viaje.cantidad_personas = pasajeros_a_bordo.length;
-
-        // Creamos la instancia del modelo con los datos
-        const nuevoViaje = new Viaje({
-            informacion_viaje,
-            pasajeros_a_bordo
-        });
-
-        // Guardamos en MongoDB Atlas de forma asíncrona
-        await nuevoViaje.save();
-
-        // Respondemos al celular con un código 211 (Creado) y el ID del viaje generado
-        res.status(201).json({
-            ok: true,
-            msg: '¡Viaje iniciado con éxito en el sistema!',
-            viajeId: nuevoViaje._id
-        });
-
-    } catch (error) {
-        console.error('Error en iniciarViaje:', error);
-        res.status(500).json({
-            ok: false,
-            msg: 'Error interno en el servidor. Comuníquese con soporte.'
-        });
+    if (!asistencia_pasajeros || asistencia_pasajeros.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        msg: 'No se puede iniciar un viaje sin pasajeros en la lista.'
+      });
     }
+
+    const nuevoViaje = new Viaje({
+      chofer_id,
+      ruta_id: ruta_id || null,
+      nombre_ruta_ejecutada,
+      hora_inicio,
+      total_pasajeros: asistencia_pasajeros.length,
+      asistencia_pasajeros
+    });
+
+    await nuevoViaje.save();
+
+    res.status(201).json({
+      ok: true,
+      msg: 'Viaje iniciado correctamente',
+      viaje: nuevoViaje
+    });
+  } catch (error) {
+    console.error('Error al iniciar viaje:', error);
+    res.status(500).json({ ok: false, msg: 'Error interno al iniciar el viaje' });
+  }
 };
 
-// 2. Registrar la firma digital de un pasajero específico durante el viaje
+// 2. Guardar firma digital táctil de un pasajero en ruta
 exports.registrarFirmaPasajero = async (req, res) => {
-    try {
-        const { viajeId, codigo_cedula, firma_base64 } = req.body;
+  try {
+    const { viajeId } = req.params;
+    const { cedula, firma_base64, latitud, longitud } = req.body;
 
-        // Validamos que los datos necesarios vengan en la petición
-        if (!viajeId || !codigo_cedula || !firma_base64) {
-            return res.status(400).json({ ok: false, msg: 'Faltan datos obligatorios para firmar.' });
-        }
-
-        // Buscamos el viaje y actualizamos al pasajero que coincida con la cédula
-        // Usamos el operador '$' de MongoDB para modificar solo el elemento correcto del arreglo
-        const viajeActualizado = await Viaje.findOneAndUpdate(
-            { _id: viajeId, "pasajeros_a_bordo.codigo_cedula": codigo_cedula },
-            { $set: { "pasajeros_a_bordo.$.firma_base64": firma_base64 } },
-            { new: true } // Nos devuelve el documento ya modificado
-        );
-
-        if (!viajeActualizado) {
-            return res.status(404).json({ ok: false, msg: 'Viaje o Pasajero no encontrado en el sistema.' });
-        }
-
-        res.status(200).json({
-            ok: true,
-            msg: 'Firma del pasajero registrada exitosamente.'
-        });
-
-    } catch (error) {
-        console.error('Error en registrarFirmaPasajero:', error);
-        res.status(500).json({ ok: false, msg: 'Error al registrar la firma.' });
+    const viaje = await Viaje.findById(viajeId);
+    if (!viaje) {
+      return res.status(404).json({ ok: false, msg: 'Viaje no encontrado' });
     }
+
+    const pasajero = viaje.asistencia_pasajeros.find(p => p.cedula === cedula);
+    if (!pasajero) {
+      return res.status(404).json({ ok: false, msg: 'Pasajero no encontrado en este viaje' });
+    }
+
+    pasajero.firma_base64 = firma_base64;
+    pasajero.hora_firma = new Date();
+    pasajero.ubicacion_gps = { latitud: latitud || null, longitud: longitud || null };
+
+    await viaje.save();
+
+    res.json({ ok: true, msg: 'Firma digital registrada con éxito' });
+  } catch (error) {
+    console.error('Error al registrar firma:', error);
+    res.status(500).json({ ok: false, msg: 'Error al guardar la firma' });
+  }
 };
 
-// 3. Finalizar el viaje y registrar la hora de llegada automáticamente
-exports.finalizarViaje = async (req, res) => {
-    try {
-        const { viajeId } = req.body;
+// 3. Terminar ruta y actualizar lista final (por si eliminaron ausentes o agregaron nuevos)
+exports.terminarViaje = async (req, res) => {
+  try {
+    const { viajeId } = req.params;
+    const { hora_fin, asistencia_pasajeros } = req.body;
 
-        if (!viajeId) {
-            return res.status(400).json({ ok: false, msg: 'El ID del viaje es requerido para finalizar.' });
-        }
+    const viajeActualizado = await Viaje.findByIdAndUpdate(
+      viajeId,
+      {
+        hora_fin,
+        estado: 'FINALIZADO',
+        asistencia_pasajeros,
+        total_pasajeros: asistencia_pasajeros.length
+      },
+      { new: true }
+    );
 
-        // Capturamos la hora actual del servidor en formato HH:MM (Hora Ecuador)
-        const ahora = new Date();
-        const hora_llegada = ahora.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit', hour12: false });
-
-        // Actualizamos el campo 'hora_llegada' en la base de datos
-        const viajeFinalizado = await Viaje.findByIdAndUpdate(
-            viajeId,
-            { $set: { "informacion_viaje.hora_llegada": hora_llegada } },
-            { new: true }
-        );
-
-        if (!viajeFinalizado) {
-            return res.status(404).json({ ok: false, msg: 'El viaje especificado no existe.' });
-        }
-
-        res.status(200).json({
-            ok: true,
-            msg: `Viaje finalizado con éxito a las ${hora_llegada}.`,
-            viaje: viajeFinalizado
-        });
-
-    } catch (error) {
-        console.error('Error en finalizarViaje:', error);
-        res.status(500).json({ ok: false, msg: 'Error interno al finalizar el viaje.' });
+    if (!viajeActualizado) {
+      return res.status(404).json({ ok: false, msg: 'Viaje no encontrado' });
     }
+
+    res.json({ ok: true, msg: 'Ruta finalizada y guardada', viaje: viajeActualizado });
+  } catch (error) {
+    console.error('Error al terminar viaje:', error);
+    res.status(500).json({ ok: false, msg: 'Error al finalizar el viaje' });
+  }
+};
+
+// 4. Obtener historial de viajes (Para el Panel del Administrador)
+exports.obtenerHistorialViajes = async (req, res) => {
+  try {
+    const viajes = await Viaje.find()
+      .populate('chofer_id', 'nombre cedula placa_asignada')
+      .sort({ createdAt: -1 });
+
+    res.json({ ok: true, viajes });
+  } catch (error) {
+    console.error('Error al obtener historial:', error);
+    res.status(500).json({ ok: false, msg: 'Error al consultar historial' });
+  }
 };
